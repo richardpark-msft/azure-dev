@@ -15,11 +15,13 @@ import (
 	"runtime"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/azure/azure-dev/cli/azd/internal"
 	"github.com/azure/azure-dev/cli/azd/pkg/errorhandler"
 	"github.com/azure/azure-dev/cli/azd/pkg/exec"
 	"github.com/azure/azure-dev/cli/azd/pkg/installer"
+	"github.com/azure/azure-dev/cli/azd/pkg/osutil"
 	"github.com/azure/azure-dev/cli/azd/pkg/output"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
@@ -46,7 +48,13 @@ func expectedPerUserInstallDir() string {
 //
 // An empty backupRoot uses the user's temporary directory.
 // Machine installations use the install directory to preserve its volume and inherited ACL.
-func backupExe(originalPath, backupRoot string) (backupPath string, err error) {
+//
+// Renames retry transient file locks (e.g. antivirus scans), so a genuinely denied
+// rename can take several seconds to fail.
+func backupExe(ctx context.Context, originalPath, backupRoot string) (backupPath string, err error) {
+	// Callers hold the installation lock, so any staged copy here is from a killed update.
+	removeStaleStagedCopies(filepath.Dir(originalPath))
+
 	tmpDir, err := os.MkdirTemp(backupRoot, "azd-update-backup")
 	if err != nil {
 		return "", fmt.Errorf("failed to create temp directory for backup: %w", err)
@@ -54,14 +62,21 @@ func backupExe(originalPath, backupRoot string) (backupPath string, err error) {
 
 	backupPath = filepath.Join(tmpDir, filepath.Base(originalPath))
 
-	if err := os.Rename(originalPath, backupPath); err != nil {
+	if err := osutil.Rename(ctx, originalPath, backupPath); err != nil {
 		_ = os.Remove(tmpDir)
 		return "", fmt.Errorf("failed to rename executable for backup: %w", err)
 	}
 
-	if err := copyFileWindows(backupPath, originalPath); err != nil {
+	if err := copyFileAtomic(ctx, backupPath, originalPath); err != nil {
 		// Copy failed — restore the rename so we don't leave a broken state.
-		_ = os.Rename(backupPath, originalPath)
+		// Recovery must still run if the update was canceled.
+		recoveryCtx, cancel := recoveryContext(ctx)
+		defer cancel()
+		if restoreErr := osutil.Rename(recoveryCtx, backupPath, originalPath); restoreErr != nil {
+			return "", fmt.Errorf(
+				"failed to create safety copy: %w; failed to restore executable from %s to %s: %w",
+				err, backupPath, originalPath, restoreErr)
+		}
 		_ = os.Remove(tmpDir)
 		return "", fmt.Errorf("failed to create safety copy of executable: %w", err)
 	}
@@ -70,37 +85,56 @@ func backupExe(originalPath, backupRoot string) (backupPath string, err error) {
 	return backupPath, nil
 }
 
-// copyFileWindows copies src to dst.
-func copyFileWindows(src, dst string) error {
-	in, err := os.Open(src)
+// stagedCopyPattern names the temporary copies staged beside the executable.
+const stagedCopyPattern = ".azd-update-*"
+
+// removeStaleStagedCopies deletes staged copies left behind when a previous update was killed
+// mid-copy. The MSI doesn't know about these files, so uninstall would never remove them.
+func removeStaleStagedCopies(dir string) {
+	matches, err := filepath.Glob(filepath.Join(dir, stagedCopyPattern))
+	if err != nil {
+		return
+	}
+
+	for _, match := range matches {
+		if err := os.Remove(match); err != nil {
+			log.Printf("WARNING: failed to remove stale staged executable %s: %v", match, err)
+		}
+	}
+}
+
+// copyFileAtomic stages a copy beside dst before replacing it, leaving dst intact on failure.
+func copyFileAtomic(ctx context.Context, src, dst string) error {
+	tmp, err := os.CreateTemp(filepath.Dir(dst), stagedCopyPattern)
 	if err != nil {
 		return err
 	}
-	defer in.Close()
+	tmpPath := tmp.Name()
+	defer func() {
+		if err := os.Remove(tmpPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("WARNING: failed to remove staged executable %s: %v", tmpPath, err)
+		}
+	}()
 
-	out, err := os.Create(dst)
-	if err != nil {
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	// copyFile syncs to disk, so a power loss can't leave a renamed but empty executable.
+	if err := copyFile(src, tmpPath); err != nil {
 		return err
 	}
 
-	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
-		return err
-	}
-
-	return out.Close()
+	return osutil.Rename(ctx, tmpPath, dst)
 }
 
 // restoreExeFromBackup overwrites the original path with the backup copy.
 // This is called when the install script fails so the user has the same
 // binary they started with (rather than a partially-installed one).
 // Returns an error if the restore fails, so the caller can advise the user on manual recovery.
-func restoreExeFromBackup(originalPath, backupPath string) error {
+func restoreExeFromBackup(ctx context.Context, originalPath, backupPath string) error {
 	// The safety copy at originalPath may be the old version or a partially-installed
-	// new binary. Overwrite it with the known-good backup.
-	_ = os.Remove(originalPath)
-
-	if err := copyFileWindows(backupPath, originalPath); err != nil {
+	// new binary. Keep it in place until the known-good replacement is ready.
+	if err := copyFileAtomic(ctx, backupPath, originalPath); err != nil {
 		log.Printf("WARNING: failed to restore executable from backup %s -> %s: %v", backupPath, originalPath, err)
 		return fmt.Errorf("failed to restore executable from backup %s -> %s: %w", backupPath, originalPath, err)
 	}
@@ -108,6 +142,22 @@ func restoreExeFromBackup(originalPath, backupPath string) error {
 	_ = os.RemoveAll(filepath.Dir(backupPath))
 	log.Printf("Restored executable from backup: %s -> %s", backupPath, originalPath)
 	return nil
+}
+
+// recoveryTimeout bounds how long we spend putting a working executable back in place.
+// It must exceed osutil.Rename's retry budget (~10s) so lock retries aren't cut short.
+const recoveryTimeout = 15 * time.Second
+
+// recoveryContext returns a context for restoring the executable after a failed update.
+// Cancellation stops the installer, but must not prevent recovery of a working executable.
+func recoveryContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), recoveryTimeout)
+}
+
+func restoreExeAfterFailedUpdate(ctx context.Context, originalPath, backupPath string) error {
+	recoveryCtx, cancel := recoveryContext(ctx)
+	defer cancel()
+	return restoreExeFromBackup(recoveryCtx, originalPath, backupPath)
 }
 
 // msiInstallation describes the MSI-installed azd that is currently running.
@@ -299,12 +349,6 @@ func (m *Manager) updateViaMSI(ctx context.Context, target *VersionInfo, writer 
 // updateMSI replaces install with target. Per-user installations run install-azd.ps1, which
 // downloads and installs the pinned MSI. Machine-wide installations download and verify the
 // pinned MSI here and run it with ALLUSERS=1 against the existing installation directory.
-//
-// The running executable is renamed aside and copied back unlocked so the installer can
-// replace it while this process keeps running from the renamed image. Installer failures
-// restore the executable, but a failed major upgrade may also remove the old machine
-// registration and require reinstallation. Once a machine MSI transaction has committed,
-// azd.exe is never rolled back on its own; verification failures retain the backup for repair.
 func (m *Manager) updateMSI(
 	ctx context.Context, target *VersionInfo, install *msiInstallation, writer io.Writer,
 ) (err error) {
@@ -315,6 +359,7 @@ func (m *Manager) updateMSI(
 	}
 	defer unlock()
 
+	// Build the install command and, for machine installs, download and verify the MSI.
 	var runArgs exec.RunArgs
 	if install.perMachine {
 		var cleanupPackage func(keepLog bool)
@@ -341,8 +386,10 @@ func (m *Manager) updateMSI(
 	if install.perMachine {
 		backupRoot = installDir
 	}
+	// azd must keep running while it waits for MSI. Rename its executable and leave
+	// a copy at the original path that MSI can replace.
 	fmt.Fprintf(writer, "Backing up current azd executable...\n")
-	backupPath, err := backupExe(install.exePath, backupRoot)
+	backupPath, err := backupExe(ctx, install.exePath, backupRoot)
 	if err != nil {
 		return newUpdateError(CodeReplaceFailed, err)
 	}
@@ -350,10 +397,13 @@ func (m *Manager) updateMSI(
 	// retainBackup: committed but unverified, so the original is kept for manual repair.
 	committed := false
 	retainBackup := false
+
+	// Restore the old executable if the update failed before committing.
+	// Keep the backup for repair if the update committed but couldn't be verified.
 	defer func() {
 		if !committed {
 			fmt.Fprintf(writer, "Restoring previous executable...\n")
-			if err := restoreExeFromBackup(install.exePath, backupPath); err != nil {
+			if err := restoreExeAfterFailedUpdate(ctx, install.exePath, backupPath); err != nil {
 				fmt.Fprintf(writer, "WARNING: could not restore previous version: %v\n", err)
 				fmt.Fprintf(writer, "Copy the backup at %s to %s to recover manually.\n", backupPath, install.exePath)
 				return
@@ -405,8 +455,8 @@ func (m *Manager) updateMSI(
 		}
 		return newUpdateError(CodeReplaceFailed, err)
 	}
-	// A machine MSI has committed its registration; the per-user script path is only
-	// trusted once the executable is verified below.
+	// A successful machine MSI has updated registration, so don't restore the old executable.
+	// For per-user installs, require a changed executable before accepting success.
 	committed = install.perMachine
 	postHash, err := hashFile(install.exePath)
 	if err != nil {

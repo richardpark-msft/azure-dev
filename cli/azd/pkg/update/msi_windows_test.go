@@ -219,7 +219,7 @@ func TestRestoreExeFromBackup(t *testing.T) {
 	require.NoError(t, os.WriteFile(backupPath, []byte("backup-content"), 0600))
 
 	// Restore should move backup → original and remove the temp dir
-	require.NoError(t, restoreExeFromBackup(originalPath, backupPath))
+	require.NoError(t, restoreExeFromBackup(t.Context(), originalPath, backupPath))
 
 	data, err := os.ReadFile(originalPath)
 	require.NoError(t, err)
@@ -247,11 +247,120 @@ func TestRestoreExeFromBackup_RemovesPartialInstall(t *testing.T) {
 	require.NoError(t, os.WriteFile(originalPath, []byte("partial-new"), 0600))
 	require.NoError(t, os.WriteFile(backupPath, []byte("good-backup"), 0600))
 
-	require.NoError(t, restoreExeFromBackup(originalPath, backupPath))
+	require.NoError(t, restoreExeFromBackup(t.Context(), originalPath, backupPath))
 
 	data, err := os.ReadFile(originalPath)
 	require.NoError(t, err)
 	require.Equal(t, "good-backup", string(data), "should have restored backup content")
+}
+
+func lockExecutableForRestore(t *testing.T, path string) windows.Handle {
+	t.Helper()
+	name, err := windows.UTF16PtrFromString(path)
+	require.NoError(t, err)
+
+	// Allow reads and writes, but block replacement until the simulated scanner releases its handle.
+	handle, err := windows.CreateFile(name, windows.GENERIC_READ,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING, 0, 0)
+	require.NoError(t, err)
+	return handle
+}
+
+func TestRestoreExeFromBackup_RetriesLockedDestination(t *testing.T) {
+	dir := t.TempDir()
+	backupDir := t.TempDir()
+	originalPath := filepath.Join(dir, "azd.exe")
+	backupPath := filepath.Join(backupDir, "azd.exe")
+	require.NoError(t, os.WriteFile(originalPath, []byte("safety-copy"), 0600))
+	require.NoError(t, os.WriteFile(backupPath, []byte("backup-content"), 0600))
+
+	handle := lockExecutableForRestore(t, originalPath)
+	released := make(chan error, 1)
+	go func() {
+		// Hold the destination through the first rename attempt to exercise the retry boundary.
+		time.Sleep(250 * time.Millisecond)
+		released <- windows.CloseHandle(handle)
+	}()
+	t.Cleanup(func() { require.NoError(t, <-released) })
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, restoreExeFromBackup(ctx, originalPath, backupPath))
+
+	data, err := os.ReadFile(originalPath)
+	require.NoError(t, err)
+	require.Equal(t, "backup-content", string(data))
+	require.NoDirExists(t, backupDir)
+}
+
+func TestRestoreExeFromBackup_LockTimeoutPreservesFiles(t *testing.T) {
+	dir := t.TempDir()
+	backupDir := t.TempDir()
+	originalPath := filepath.Join(dir, "azd.exe")
+	backupPath := filepath.Join(backupDir, "azd.exe")
+	require.NoError(t, os.WriteFile(originalPath, []byte("safety-copy"), 0600))
+	require.NoError(t, os.WriteFile(backupPath, []byte("backup-content"), 0600))
+
+	handle := lockExecutableForRestore(t, originalPath)
+	t.Cleanup(func() { require.NoError(t, windows.CloseHandle(handle)) })
+
+	ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+	defer cancel()
+	require.ErrorIs(t, restoreExeFromBackup(ctx, originalPath, backupPath), context.DeadlineExceeded)
+
+	data, err := os.ReadFile(originalPath)
+	require.NoError(t, err)
+	require.Equal(t, "safety-copy", string(data))
+	data, err = os.ReadFile(backupPath)
+	require.NoError(t, err)
+	require.Equal(t, "backup-content", string(data))
+
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1, "failed restore must remove its staged copy")
+}
+
+func TestRestoreExeFromBackup_MissingBackupPreservesDestination(t *testing.T) {
+	dir := t.TempDir()
+	originalPath := filepath.Join(dir, "azd.exe")
+	require.NoError(t, os.WriteFile(originalPath, []byte("safety-copy"), 0600))
+
+	err := restoreExeFromBackup(t.Context(), originalPath, filepath.Join(dir, "missing.exe"))
+	require.ErrorIs(t, err, os.ErrNotExist)
+	data, err := os.ReadFile(originalPath)
+	require.NoError(t, err)
+	require.Equal(t, "safety-copy", string(data))
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+}
+
+func TestRestoreExeAfterFailedUpdate_CanceledInstaller(t *testing.T) {
+	dir := t.TempDir()
+	backupDir := t.TempDir()
+	originalPath := filepath.Join(dir, "azd.exe")
+	backupPath := filepath.Join(backupDir, "azd.exe")
+	require.NoError(t, os.WriteFile(backupPath, []byte("backup-content"), 0600))
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.NoError(t, restoreExeAfterFailedUpdate(ctx, originalPath, backupPath))
+	data, err := os.ReadFile(originalPath)
+	require.NoError(t, err)
+	require.Equal(t, "backup-content", string(data))
+}
+
+func TestRemoveStaleStagedCopies(t *testing.T) {
+	dir := t.TempDir()
+	exePath := filepath.Join(dir, "azd.exe")
+	stalePath := filepath.Join(dir, ".azd-update-123")
+	require.NoError(t, os.WriteFile(exePath, []byte("azd"), 0600))
+	require.NoError(t, os.WriteFile(stalePath, []byte("partial"), 0600))
+
+	removeStaleStagedCopies(dir)
+
+	require.NoFileExists(t, stalePath)
+	require.FileExists(t, exePath)
 }
 
 func TestUpdateViaMSI_NonStandardInstallBlocks(t *testing.T) {
@@ -402,7 +511,7 @@ func TestVerifyAuthenticodeLiteralPath(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "O'Connor [1] & Tools")
 	require.NoError(t, os.Mkdir(dir, 0755))
 	signedFile := filepath.Join(dir, "signed.exe")
-	require.NoError(t, copyFileWindows(powershell, signedFile))
+	require.NoError(t, copyFile(powershell, signedFile))
 
 	var output bytes.Buffer
 	manager := NewManager(exec.NewCommandRunner(nil), nil)
@@ -429,13 +538,13 @@ func TestBackupExeRunningProcess(t *testing.T) {
 		require.NoError(t, err)
 		before, err := hashFile(exePath)
 		require.NoError(t, err)
-		backup, err := backupExe(exePath, filepath.Dir(exePath))
+		backup, err := backupExe(t.Context(), exePath, filepath.Dir(exePath))
 		require.NoError(t, err)
 		require.Equal(t, filepath.Dir(exePath), filepath.Dir(filepath.Dir(backup)))
 		after, err := hashFile(exePath)
 		require.NoError(t, err)
 		require.Equal(t, before, after)
-		require.NoError(t, restoreExeFromBackup(exePath, backup))
+		require.NoError(t, restoreExeFromBackup(t.Context(), exePath, backup))
 		var output bytes.Buffer
 		cleanMSIBackup(backup, &output)
 		if mode == "restricted" {
@@ -458,7 +567,7 @@ func TestBackupExeRunningProcess(t *testing.T) {
 			installDir := filepath.Join(t.TempDir(), "O'Connor & Tools")
 			require.NoError(t, os.Mkdir(installDir, 0755))
 			testExe := filepath.Join(installDir, "azd.exe")
-			require.NoError(t, copyFileWindows(source, testExe))
+			require.NoError(t, copyFile(source, testExe))
 			if restricted {
 				args := exec.NewRunArgs(testExe, "-test.run=^TestBackupExeRunningProcess$").
 					WithShell(false).

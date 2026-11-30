@@ -257,6 +257,11 @@ Windows updates preserve MSI ownership. The default per-user installation contin
    - Machine backups stay on the install volume and inherit the installation directory's ACL.
    - Per-user backups use the user's temporary directory.
    - Copy the backup back as an unlocked safety net at the original path
+   - Renames retry Windows sharing violations and access-denied errors up to 10 times, one second apart
+   - Safety copies and restores are staged beside the destination, flushed to disk, then renamed into place with retries
+   - Staged copies left behind by a killed update are removed at the start of the next backup
+   - Recovery has a separate 15-second timeout so installer cancellation does not prevent restoration
+   - If restoration fails, retain the backup for manual recovery and leave the destination untouched by the failed replacement
    - Restore the original executable if the installer fails. Existing release MSIs can remove the old product before the new installation's rollback transaction, so restoring the executable alone does not restore machine registration or PATH.
    - Machine installer failures include guidance to reinstall the stable MSI with ALLUSERS=1 and the existing INSTALLDIR.
 5. Run the installer
@@ -424,5 +429,27 @@ The update command is listed as **Beta** in [`feature-stages.md`](../feature-sta
 ### 9. Update Banner Suppression
 
 The startup "out of date" warning banner is suppressed during `azd update` (stale version is in-process and about to be replaced) and `azd config` (user is managing settings — showing a warning alongside config changes is noise). This is handled by `suppressUpdateBanner()` in `main.go`.
+
+### Testing a real machine-wide MSI self-update
+
+From the repository root, run [Test-MsiSelfUpdate.ps1](../../../../eng/scripts/Test-MsiSelfUpdate.ps1):
+
+```powershell
+.\eng\scripts\Test-MsiSelfUpdate.ps1
+```
+
+By default, the script uses Git and Go to select the newest published x64 release MSI older than
+the latest stable version and build the current checkout with that baseline's version metadata.
+Use `-OldVersion` to pin the baseline. To skip the build, also pass `-BranchBinary` with an x64
+binary that reports the pinned version. A normal development build refuses self-update.
+
+Requires Docker in Windows-container mode with an x64 daemon and support for Hyper-V isolation.
+Override `-Image` and `-Isolation` for the host's supported Server Core version and isolation mode.
+The script installs the old MSI inside a disposable container, substitutes the branch binary, and
+runs its real update to the latest stable release. It checks executable version and signature,
+MSI product registration, the custom installation directory, machine PATH, and backup cleanup.
+Logs and `result.json` are retained in a new output directory even when the test fails.
+This covers machine-wide success only, not per-user installs, desktop UAC, reboot completion, or
+actual MSI rollback after failure. No host MSI installation is changed.
 
 ---
